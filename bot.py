@@ -1,28 +1,31 @@
-
 import requests
 from datetime import datetime, timezone
 
-DEX = "https://api.dexscreener.com"
-RPC = "https://api.mainnet-beta.solana.com"
-
-MIN_LIQUIDITY = 20000
-MIN_VOLUME = 5000
-MIN_SCORE = 55
-
 session = requests.Session()
+session.headers.update({"User-Agent": "Solana-Meme-Scanner/1.0"})
 
-def get(url):
+RPC_URL = "https://api.mainnet-beta.solana.com"
+
+MIN_LIQUIDITY = 30000
+MIN_VOLUME = 10000
+MIN_SCORE = 65
+MAX_HOURLY_DROP = -8
+MAX_HOURLY_GAIN = 100
+
+
+def get_json(url):
     try:
-        r = session.get(url, timeout=20)
-        r.raise_for_status()
-        return r.json()
+        response = session.get(url, timeout=20)
+        response.raise_for_status()
+        return response.json()
     except Exception:
         return None
 
-def check_authorities(address):
+
+def get_authorities(address):
     try:
-        r = requests.post(
-            RPC,
+        response = session.post(
+            RPC_URL,
             json={
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -34,221 +37,239 @@ def check_authorities(address):
             },
             timeout=20
         )
-        data = r.json()["result"]["value"]
-        if not data:
-            return None
-
-        info = data["data"]["parsed"]["info"]
+        response.raise_for_status()
+        data = response.json()
+        info = data["result"]["value"]["data"]["parsed"]["info"]
 
         return (
-            info.get("mintAuthority") is None
-            and info.get("freezeAuthority") is None
+            info.get("mintAuthority") is None,
+            info.get("freezeAuthority") is None
         )
     except Exception:
-        return None
+        return None, None
+
+
+def get_candidates():
+    data = get_json(
+        "https://api.dexscreener.com/token-profiles/latest/v1"
+    )
+
+    if not data:
+        return []
+
+    addresses = list(dict.fromkeys(
+        item.get("tokenAddress")
+        for item in data
+        if item.get("chainId") == "solana"
+        and item.get("tokenAddress")
+    ))[:30]
+
+    if not addresses:
+        return []
+
+    url = (
+        "https://api.dexscreener.com/tokens/v1/solana/"
+        + ",".join(addresses)
+    )
+
+    pairs = get_json(url)
+
+    if not isinstance(pairs, list):
+        return []
+
+    best_pairs = {}
+
+    for pair in pairs:
+        token = pair.get("baseToken", {})
+        address = token.get("address")
+
+        if not address:
+            continue
+
+        liquidity = pair.get("liquidity", {}).get("usd", 0) or 0
+
+        if address not in best_pairs:
+            best_pairs[address] = pair
+        else:
+            old_liquidity = (
+                best_pairs[address].get("liquidity", {}).get("usd", 0)
+                or 0
+            )
+
+            if liquidity > old_liquidity:
+                best_pairs[address] = pair
+
+    return list(best_pairs.values())
+
 
 def score_coin(pair):
+    token = pair.get("baseToken", {})
+    address = token.get("address")
+    name = token.get("name", "Unknown")
+
+    liquidity = pair.get("liquidity", {}).get("usd", 0) or 0
+    volume = pair.get("volume", {}).get("h1", 0) or 0
+    change = pair.get("priceChange", {}).get("h1", 0) or 0
+
+    txns = pair.get("txns", {}).get("h1", {})
+    buys = txns.get("buys", 0) or 0
+    sells = txns.get("sells", 0) or 0
+
+    created = pair.get("pairCreatedAt")
+    age_hours = 0
+
+    if created:
+        age_hours = (
+            datetime.now(timezone.utc).timestamp()
+            - created / 1000
+        ) / 3600
+
+    if liquidity < MIN_LIQUIDITY:
+        return None
+
+    if volume < MIN_VOLUME:
+        return None
+
+    if change < MAX_HOURLY_DROP:
+        return None
+
+    if change > MAX_HOURLY_GAIN:
+        return None
+
+    if buys + sells == 0:
+        return None
+
+    buy_ratio = buys / max(sells, 1)
+
+    if buy_ratio < 1.05:
+        return None
+
     score = 0
     reasons = []
 
-    liquidity = float(
-        pair.get("liquidity", {}).get("usd") or 0
-    )
-    volume = float(pair.get("volume", {}).get("h1") or 0)
-
-    txns = pair.get("txns", {}).get("h1", {})
-    buys = int(txns.get("buys") or 0)
-    sells = int(txns.get("sells") or 0)
-
-    change = float(
-        pair.get("priceChange", {}).get("h1") or 0
-    )
-
-    created = pair.get("pairCreatedAt")
-    age = None
-
-    if created:
-        age = (
-            datetime.now(timezone.utc).timestamp() * 1000
-            - created
-        ) / 60000
-
     # Liquidity: 20 points
-    if liquidity >= 50000:
+    if liquidity >= 100000:
         score += 20
-        reasons.append("Strong liquidity")
-    elif liquidity >= 30000:
+    elif liquidity >= 50000:
         score += 15
-        reasons.append("Good liquidity")
-    elif liquidity >= MIN_LIQUIDITY:
-        score += 10
-        reasons.append("Minimum liquidity passed")
     else:
-        return None
+        score += 10
+
+    reasons.append("Liquidity passed")
 
     # Volume: 20 points
-    if volume >= 50000:
+    if volume >= 100000:
         score += 20
-        reasons.append("High trading volume")
-    elif volume >= 20000:
+    elif volume >= 30000:
         score += 15
-        reasons.append("Good trading volume")
-    elif volume >= MIN_VOLUME:
-        score += 10
-        reasons.append("Minimum volume passed")
     else:
-        return None
+        score += 10
+
+    reasons.append("Trading volume passed")
 
     # Buying activity: 15 points
-    if buys + sells < 20:
-        return None
-
-    ratio = buys / max(sells, 1)
-
-    if ratio >= 2:
+    if buy_ratio >= 1.5:
         score += 15
-        reasons.append("Strong buying activity")
-    elif ratio >= 1.3:
-        score += 10
-        reasons.append("Positive buying activity")
-    elif ratio > 1:
-        score += 5
+    elif buy_ratio >= 1.2:
+        score += 12
     else:
-        reasons.append("Selling pressure")
+        score += 8
+
+    reasons.append("More buys than sells")
 
     # Momentum: 15 points
-    if 2 <= change <= 15:
+    if 0 <= change <= 35:
         score += 15
-        reasons.append("Healthy positive momentum")
-    elif 0 < change < 2:
+    elif -8 <= change < 0:
         score += 8
-        reasons.append("Mild positive momentum")
-    elif 15 < change <= 25:
+    else:
         score += 5
-        reasons.append("Fast momentum: caution")
-    else:
-        reasons.append("Weak or excessive momentum")
 
-    # Pair age: 10 points
-    if age is not None:
-        if 30 <= age <= 1440:
-            score += 10
-            reasons.append("Established trading history")
-        elif 5 <= age < 30:
-            score += 5
-            reasons.append("Very new pool")
-        elif 1440 < age <= 4320:
-            score += 7
-            reasons.append("Older active pool")
-        else:
-            return None
-    else:
-        reasons.append("Pair age unavailable")
+    reasons.append("Hourly price movement passed")
+
+    # Trading history: 10 points
+    if age_hours >= 24:
+        score += 10
+    elif age_hours >= 6:
+        score += 7
+    elif age_hours >= 1:
+        score += 4
+
+    reasons.append("Trading history checked")
 
     # Mint and freeze authority: 10 points
-    address = pair.get("baseToken", {}).get("address")
-    authorities = check_authorities(address)
+    mint_revoked, freeze_revoked = get_authorities(address)
 
-    if authorities is True:
+    if mint_revoked is True and freeze_revoked is True:
         score += 10
         reasons.append("Mint and freeze authorities revoked")
-    elif authorities is False:
-        reasons.append("Active token authority: caution")
+    elif mint_revoked is True or freeze_revoked is True:
+        score += 5
+        reasons.append("One authority revoked")
     else:
-        reasons.append("Authority status unavailable")
+        reasons.append("Authority check failed or not fully passed")
 
     return {
-        "score": score,
-        "symbol": pair.get("baseToken", {}).get("symbol", "Unknown"),
+        "name": name,
         "address": address,
-        "price": pair.get("priceUsd"),
+        "score": score,
+        "price": pair.get("priceUsd", "Unknown"),
         "liquidity": liquidity,
         "volume": volume,
+        "change": change,
         "buys": buys,
         "sells": sells,
-        "change": change,
+        "age": age_hours,
         "reasons": reasons,
-        "url": pair.get("url")
+        "chart": pair.get("url", "")
     }
 
-def scan():
+
+def main():
     print("\nSOLANA MEMECOIN RANKER")
     print(datetime.now(timezone.utc))
     print("=" * 45)
 
-    profiles = get(f"{DEX}/token-profiles/latest/v1")
-
-    if not isinstance(profiles, list):
-        print("Market data unavailable.")
-        return
-
-    addresses = list(dict.fromkeys(
-        p["tokenAddress"]
-        for p in profiles
-        if p.get("chainId") == "solana"
-        and p.get("tokenAddress")
-    ))[:30]
-
-    if not addresses:
-        print("No Solana tokens found.")
-        return
-
-    url = f"{DEX}/tokens/v1/solana/{','.join(addresses)}"
-    pairs = get(url)
-
-    if not isinstance(pairs, list):
-        print("Could not retrieve trading pairs.")
-        return
-
+    pairs = get_candidates()
     results = []
 
-    for address in addresses:
-        matching = [
-            p for p in pairs
-            if p.get("baseToken", {}).get("address") == address
-        ]
-
-        if not matching:
-            continue
-
-        best_pair = max(
-            matching,
-            key=lambda p: float(
-                p.get("liquidity", {}).get("usd") or 0
-            )
-        )
-
-        result = score_coin(best_pair)
+    for pair in pairs:
+        result = score_coin(pair)
 
         if result and result["score"] >= MIN_SCORE:
             results.append(result)
 
     results.sort(
-        key=lambda x: x["score"],
+        key=lambda coin: coin["score"],
         reverse=True
     )
 
     print(f"\nCandidates passing filters: {len(results)}")
 
     if not results:
-        print("No qualifying coins. No trade.")
+        print("\nNo coins passed the safety filters.")
+        print("Better to wait than force a trade.")
         return
 
-    for i, coin in enumerate(results[:10], 1):
-        print("\n" + "=" * 35)
-        print(f"RANK #{i}: {coin['symbol']}")
-        print(f"SCORE: {coin['score']}/90")
+    for number, coin in enumerate(results[:5], 1):
+        print("\n" + "=" * 40)
+        print(f"RANK #{number}: {coin['name']}")
+        print(f"SCORE: {coin['score']}/100")
         print(f"Price: ${coin['price']}")
         print(f"Liquidity: ${coin['liquidity']:,.2f}")
         print(f"1h Volume: ${coin['volume']:,.2f}")
         print(f"1h Change: {coin['change']}%")
         print(f"Buys: {coin['buys']} | Sells: {coin['sells']}")
+        print(f"Age: {coin['age']:.1f} hours")
+
         print("Reasons:")
         for reason in coin["reasons"]:
-            print("-", reason)
-        print("Chart:", coin["url"])
+            print(f"- {reason}")
+
+        print(f"Chart: {coin['chart']}")
 
     print("\nSCAN COMPLETE - NO REAL TRADES PLACED.")
 
+
 if __name__ == "__main__":
-    scan()
+    main()
